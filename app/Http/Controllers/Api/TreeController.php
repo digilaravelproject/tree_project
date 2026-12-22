@@ -25,9 +25,140 @@ use Intervention\Image\Drivers\Gd\Driver;
 class TreeController extends Controller
 {
     /**
-     * Store Tree Record(s) with Batch Support and Base64 Images
+     * Store Tree Record(s) with Duplicate Prevention and Batch Support
      */
     public function store(Request $request)
+    {
+        try {
+            $input = $request->json()->all();
+
+            $treeDataList = (isset($input[0]) && is_array($input[0]))
+                ? $input
+                : [$input];
+
+            $createdTrees = [];
+            $existingTrees = [];
+
+            $destinationPath = public_path('tree_images');
+
+            if (!file_exists($destinationPath)) {
+                mkdir($destinationPath, 0775, true);
+            }
+
+            foreach ($treeDataList as $index => $treeData) {
+
+                $validator = Validator::make($treeData, [
+                    'user_id' => 'required|exists:users,id',
+                    'tree_name' => 'required|string|max:255',
+                    'project_id' => 'required|integer|exists:projects,id',
+                    'tree_no' => 'required',
+                    'latitude' => 'nullable',
+                    'longitude' => 'nullable',
+                ]);
+
+                if ($validator->fails()) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => $validator->errors()->first(),
+                        'errors' => $validator->errors()
+                    ], 422);
+                }
+
+                // Check whether this tree already exists.
+                $existingTree = MtTree::where('project_id', $treeData['project_id'])
+                    ->where('user_id', $treeData['user_id'])
+                    ->where('tree_no', $treeData['tree_no'])
+                    ->first();
+
+                if ($existingTree) {
+                    $existingTrees[] = $existingTree;
+                    continue;
+                }
+
+                // Handle Base64 Images
+                $savedImagesPaths = [];
+
+                $imagesInput = $treeData['all_captured_images']
+                    ?? $treeData['tree_image_upload']
+                    ?? [];
+
+                if (is_string($imagesInput)) {
+                    $decoded = json_decode($imagesInput, true);
+
+                    $imagesInput = is_array($decoded)
+                        ? $decoded
+                        : explode(',', $imagesInput);
+                }
+
+                foreach ((array) $imagesInput as $base64Image) {
+
+                    $savedPath = $this->saveBase64Image(
+                        $base64Image,
+                        $destinationPath
+                    );
+
+                    if ($savedPath) {
+                        $savedImagesPaths[] = $savedPath;
+                    }
+                }
+
+                $tree = MtTree::create([
+                    'project_id' => $treeData['project_id'],
+                    'user_id' => $treeData['user_id'],
+                    'ward_plot_no' => $treeData['ward_plot_no'] ?? null,
+                    'tree_no' => $treeData['tree_no'],
+                    'tree_name' => $treeData['tree_name'],
+                    'scientific_name' => $treeData['scientific_name'] ?? null,
+                    'family' => $treeData['family'] ?? null,
+                    'girth' => $treeData['girth'] ?? null,
+                    'height' => $treeData['height'] ?? null,
+                    'canopy' => $treeData['canopy'] ?? null,
+                    'age' => $treeData['age'] ?? null,
+                    'condition' => $treeData['condition'] ?? null,
+                    'address' => $treeData['address'] ?? null,
+                    'landmark' => $treeData['landmark'] ?? null,
+                    'ownership' => $treeData['ownership'] ?? null,
+                    'concern_person' => $treeData['concern_person'] ?? null,
+                    'remark' => $treeData['remark'] ?? null,
+                    'tree_image_upload' => json_encode($savedImagesPaths),
+                    'all_captured_images' => $savedImagesPaths,
+                    'latitude' => $treeData['latitude'] ?? null,
+                    'longitude' => $treeData['longitude'] ?? null,
+                    'datetime' => $treeData['datetime'] ?? null,
+                    'device_id' => $treeData['device_id'] ?? null,
+                    'app_version' => $treeData['app_version'] ?? null,
+                ]);
+
+                $createdTrees[] = $tree;
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Tree records processed successfully',
+                'created_count' => count($createdTrees),
+                'duplicate_count' => count($existingTrees),
+                'count' => count($createdTrees),
+                'data' => $createdTrees,
+                'existing_trees' => $existingTrees
+            ], 200);
+
+        } catch (\Exception $e) {
+
+            Log::error("Tree Store Error: " . $e->getMessage(), [
+                'trace' => $e->getTraceAsString()
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to save tree records: ' . $e->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Store Tree Record(s) with Batch Support and Base64 Images
+     */
+    public function store_duplicate_tree_inserted(Request $request)
     {
         try {
             $input = $request->json()->all();
@@ -115,6 +246,200 @@ class TreeController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to save tree records: ' . $e->getMessage()
+            ], 500);
+        }
+    }
+    
+    public function store_new(Request $request)
+    {
+        try {
+            $input = $request->json()->all();
+
+            $treeDataList = (isset($input[0]) && is_array($input[0]))
+                ? $input
+                : [$input];
+
+            $createdTrees = [];
+            $destinationPath = public_path('tree_images');
+
+            if (!file_exists($destinationPath)) {
+                if (!mkdir($destinationPath, 0775, true) && !is_dir($destinationPath)) {
+                    throw new \RuntimeException('Unable to create tree images directory.');
+                }
+            }
+
+            foreach ($treeDataList as $index => $treeData) {
+
+                if (!is_array($treeData)) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Invalid tree data at record ' . ($index + 1),
+                        'record_index' => $index,
+                    ], 422);
+                }
+
+                /*
+                * STEP 1: Validate canopy FIRST.
+                * This ensures an invalid canopy value such as "5 3"
+                * is reported before missing required fields.
+                */
+                if (
+                    array_key_exists('canopy', $treeData) &&
+                    $treeData['canopy'] !== null &&
+                    $treeData['canopy'] !== '' &&
+                    !is_numeric($treeData['canopy'])
+                ) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'The canopy field must be a valid decimal number. Received: ' .
+                            (is_scalar($treeData['canopy'])
+                                ? $treeData['canopy']
+                                : 'invalid value'),
+                        'errors' => [
+                            'canopy' => [
+                                'The canopy field must be a valid decimal number. Received: ' .
+                                    (is_scalar($treeData['canopy'])
+                                        ? $treeData['canopy']
+                                        : 'invalid value'),
+                            ],
+                        ],
+                        'record_index' => $index,
+                    ], 422);
+                }
+
+                /*
+                * STEP 2: Perform the remaining validation.
+                */
+                $validator = Validator::make($treeData, [
+                    'user_id' => 'required',
+                    'tree_name' => 'required|string|max:255',
+                    'project_id' => 'required|integer|exists:projects,id',
+                    'latitude' => 'nullable|numeric|between:-90,90',
+                    'longitude' => 'nullable|numeric|between:-180,180',
+                    'girth' => 'nullable|numeric',
+                    'height' => 'nullable|numeric',
+                    'canopy' => 'nullable|numeric',
+                    'age' => 'nullable|numeric',
+                ]);
+
+                if ($validator->fails()) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => $validator->errors()->first(),
+                        'errors' => $validator->errors(),
+                        'record_index' => $index,
+                    ], 422);
+                }
+
+                // Handle Images (Array of Base64)
+                $savedImagesPaths = [];
+
+                $imagesInput = $treeData['all_captured_images']
+                    ?? $treeData['tree_image_upload']
+                    ?? [];
+
+                if (is_string($imagesInput)) {
+                    $decoded = json_decode($imagesInput, true);
+
+                    $imagesInput = is_array($decoded)
+                        ? $decoded
+                        : explode(',', $imagesInput);
+                }
+
+                foreach ((array) $imagesInput as $base64Image) {
+                    try {
+                        $savedPath = $this->saveBase64Image(
+                            $base64Image,
+                            $destinationPath
+                        );
+
+                        if ($savedPath) {
+                            $savedImagesPaths[] = $savedPath;
+                        }
+                    } catch (\Throwable $imageException) {
+                        Log::error('Tree image save error: ' . $imageException->getMessage());
+
+                        return response()->json([
+                            'success' => false,
+                            'message' => 'Failed to save tree image.',
+                            'record_index' => $index,
+                        ], 422);
+                    }
+                }
+
+                // Save tree record
+                $tree = MtTree::create([
+                    'project_id' => $treeData['project_id'],
+                    'user_id' => $treeData['user_id'],
+                    'ward_plot_no' => $treeData['ward_plot_no'] ?? null,
+                    'tree_no' => $treeData['tree_no'] ?? null,
+                    'tree_name' => $treeData['tree_name'],
+                    'scientific_name' => $treeData['scientific_name'] ?? null,
+                    'family' => $treeData['family'] ?? null,
+                    'girth' => $treeData['girth'] ?? null,
+                    'height' => $treeData['height'] ?? null,
+                    'canopy' => $treeData['canopy'] ?? null,
+                    'age' => $treeData['age'] ?? null,
+                    'condition' => $treeData['condition'] ?? null,
+                    'address' => $treeData['address'] ?? null,
+                    'landmark' => $treeData['landmark'] ?? null,
+                    'ownership' => $treeData['ownership'] ?? null,
+                    'concern_person' => $treeData['concern_person'] ?? null,
+                    'remark' => $treeData['remark'] ?? null,
+                    'tree_image_upload' => json_encode($savedImagesPaths),
+                    'all_captured_images' => $savedImagesPaths,
+                    'latitude' => $treeData['latitude'] ?? null,
+                    'longitude' => $treeData['longitude'] ?? null,
+                    'datetime' => $treeData['datetime'] ?? null,
+                    'device_id' => $treeData['device_id'] ?? null,
+                    'app_version' => $treeData['app_version'] ?? null,
+                ]);
+
+                $createdTrees[] = $tree;
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Tree record(s) created successfully',
+                'count' => count($createdTrees),
+                'data' => $createdTrees,
+            ], 201);
+
+        } catch (\Illuminate\Database\QueryException $e) {
+
+            Log::error('Tree Store Database Error: ' . $e->getMessage(), [
+                'trace' => $e->getTraceAsString(),
+            ]);
+
+            $message = 'A database error occurred while saving tree records.';
+
+            if (
+                str_contains($e->getMessage(), 'Incorrect decimal value') ||
+                str_contains($e->getMessage(), '1366')
+            ) {
+                $message = 'Invalid numeric value provided for a database field. Please check canopy, girth, height, age, and other numeric fields.';
+            }
+
+            return response()->json([
+                'success' => false,
+                'message' => $message,
+                'error' => app()->environment('production')
+                    ? null
+                    : $e->getMessage(),
+            ], 500);
+
+        } catch (\Throwable $e) {
+
+            Log::error('Tree Store Error: ' . $e->getMessage(), [
+                'trace' => $e->getTraceAsString(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to save tree records.',
+                'error' => app()->environment('production')
+                    ? null
+                    : $e->getMessage(),
             ], 500);
         }
     }
@@ -219,7 +544,7 @@ class TreeController extends Controller
     /**
      * Fetch Trees for a Project with Accessibility Logic (For Customers)
      */
-    public function tree_on_project_id(Request $request)
+    public function tree_on_project_id_old(Request $request)
     {
         try {
             $validator = Validator::make($request->all(), [
@@ -294,6 +619,183 @@ class TreeController extends Controller
             ], 500);
         }
     }
+    
+    /**
+     * Fetch Trees for a Project with Accessibility Logic (For Customers)
+     * Supports Pagination and Descending Tree Number Order
+     */
+    public function tree_on_project_id(Request $request)
+    {
+        try {
+            $validator = Validator::make($request->all(), [
+                'project_id' => 'required|exists:projects,id',
+                'user_id' => 'required|exists:users,id',
+                'per_page' => 'nullable|integer|min:1|max:100',
+                'page' => 'nullable|integer|min:1',
+            ]);
+
+            if ($validator->fails()) {
+                return response()->json([
+                    'status' => false,
+                    'message' => $validator->errors()->first()
+                ], 422);
+            }
+
+            $user = User::find($request->user_id);
+
+            $freeTreeIds = [];
+            $paidTreeIds = [];
+
+            $perPage = $request->input('per_page', 10);
+
+            if ($user->role_id == 3) {
+                $freeTreeData = UserFreeTree::where('user_id', $user->id)->first();
+
+                $freeTreeIds = $freeTreeData
+                    ? (array) $freeTreeData->tree_ids
+                    : [];
+
+                $paidTreeIds = UserPaidTree::where('user_id', $user->id)
+                    ->pluck('mt_tree_id')
+                    ->toArray();
+            }
+
+            // Base query
+            $treeQuery = MtTree::where('project_id', $request->project_id);
+
+            // Summary calculation for ALL trees (not only current page)
+            $totalTrees = (clone $treeQuery)->count();
+
+            if ($user->role_id != 3) {
+
+                $freeCount = $totalTrees;
+                $paidCount = 0;
+                $accessibleCount = $totalTrees;
+
+            } else {
+
+                $freeCount = (clone $treeQuery)
+                    ->whereIn('id', $freeTreeIds)
+                    ->count();
+
+                $paidCount = (clone $treeQuery)
+                    ->whereIn('id', $paidTreeIds)
+                    ->count();
+
+                $accessibleIds = array_unique(array_merge(
+                    $freeTreeIds,
+                    $paidTreeIds
+                ));
+
+                $accessibleCount = (clone $treeQuery)
+                    ->whereIn('id', $accessibleIds)
+                    ->count();
+            }
+
+            $summary = [
+                'total_trees' => $totalTrees,
+                'free_trees' => $freeCount,
+                'paid_trees' => $paidCount,
+                'accessible_trees' => $accessibleCount,
+                'locked_trees' => $totalTrees - $accessibleCount,
+            ];
+
+            // Pagination + Tree Number DESC
+            $trees = $treeQuery
+                ->orderByRaw('CAST(tree_no AS UNSIGNED) ASC')
+                ->orderByDesc('id')
+                ->paginate($perPage);
+
+            // Transform only current page records
+            $trees->getCollection()->transform(function ($tree) use (
+                $freeTreeIds,
+                $paidTreeIds,
+                $user
+            ) {
+
+                // Fix double encoded images if they exist
+                $captured = $tree->all_captured_images;
+
+                if (
+                    is_array($captured) &&
+                    count($captured) == 1 &&
+                    is_string($captured[0]) &&
+                    str_starts_with($captured[0], '[')
+                ) {
+                    $captured = json_decode($captured[0], true);
+                }
+
+                $tree->all_captured_images = (array) $captured;
+
+                // Privacy / Optimization
+                $tree->tree_image_upload = "";
+
+                // Convert IDs into labels
+                $tree->tree_name = Tree::where('id', $tree->tree_name)
+                    ->value('name') ?? $tree->tree_name;
+
+                $tree->scientific_name = ScientificName::where(
+                    'id',
+                    $tree->scientific_name
+                )->value('scientific_name') ?? $tree->scientific_name;
+
+                $tree->family = Family::where('id', $tree->family)
+                    ->value('family_name') ?? $tree->family;
+
+                // Accessibility logic
+                if ($user->role_id != 3) {
+
+                    $tree->is_accessible = true;
+                    $tree->is_free = true;
+                    $tree->is_paid = false;
+
+                } else {
+
+                    $tree->is_free = in_array(
+                        $tree->id,
+                        (array) $freeTreeIds
+                    );
+
+                    $tree->is_paid = in_array(
+                        $tree->id,
+                        $paidTreeIds
+                    );
+
+                    $tree->is_accessible = $tree->is_free || $tree->is_paid;
+                }
+
+                return $tree;
+            });
+
+            return response()->json([
+                'status' => true,
+                'data' => $trees->items(),
+
+                'pagination' => [
+                    'current_page' => $trees->currentPage(),
+                    'per_page' => $trees->perPage(),
+                    'total' => $trees->total(),
+                    'last_page' => $trees->lastPage(),
+                    'from' => $trees->firstItem(),
+                    'to' => $trees->lastItem(),
+                    'has_more_pages' => $trees->hasMorePages(),
+                ],
+
+                'summary' => $summary
+            ]);
+
+        } catch (Exception $e) {
+
+            Log::error("Tree Fetch Error: " . $e->getMessage());
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Something went wrong while fetching trees: '
+                    . $e->getMessage()
+            ], 500);
+        }
+    }
+
 
     /**
      * Single Tree View
